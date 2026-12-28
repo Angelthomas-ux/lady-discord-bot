@@ -173,28 +173,29 @@ FIXED = [
     ("🚀 Méga Boost", time(21, 0), time(21, 30), "mega"),
 ]
 
-SESSION_IMAGES = {
-    "🌙 Nocturne": ("Nocture", "stop nocturne"),
-    "☕ Petit déjeuner": ("Session Petit Déjeuner aux Dou...", "Fin de la session Petit Déjeuner"),
-    "🍹 Apéro": ("Session Apéro _ Lady's Boost", "stop"),
-    "🍽️ Repas": ("repas", "stop"),
-    "🚀 Méga Boost": ("méga boost", "stop méga boost"),
-    "🛍️ Offre sur article": ("1 lien offre", "stop offre"),
-    "👗 Dressing": ("session dressing", "stop dressing"),
-    "👗 Article": ("stop article", "stop article"),
-    "🛍️ Lot et offre": ("lot offre", "stop lot offre"),
-    "☀️ Printemps/Été": ("été", "stop ete"),
-    "🍂 Automne/Hiver": ("hiver", "stop hiver"),
-    "👗 Femme": ("femme", "stop femme"),
-    "👔 Homme": ("homme", "stop homme"),
-    "🧸 Enfants": ("session enfants", "Fin de session enfants сия"),
-    "⚠️ Retrait d'un avertissement": ("retrait avertissement", "stop avertissement"),
-    "💔 Retrait de favoris": ("retrait fav", "stop retrait fav"),
-    "✖️ Multiplicateur Mystère": ("multiplicateur mystère", "stop multiplicateur"),
-    "🏷️ Petits Prix": ("petit prix", "stop petit prix"),
-    "👑 Coup de Cœur": ("stop coeur", "stop coeur"),
-    "⚡ Speed Session": ("session speed", "stop speed"),
+
+  SESSION_IMAGES = {
+    "🌙 Nocturne": ("Nocture.png", "Arrête nocturne.png"),
+    "☕ Petit déjeuner": ("Session Petit Déjeuner aux Douceurs Dorées.png", "Fin de la session Petit Déjeuner.png"),
+    "🍹 Apéro": ("Session Apéro _ Lady's Boost.png", "stop.png"),
+    "🍽️ Repas": ("repas.png", "stop.png"),
+    "🚀 Méga Boost": ("méga boost.png", "Arrête Méga boost.png"),
+    "🛍️ Offre sur article": ("1 lien offre.png", "Arrête offre.png"),
+    "👗 Dressing": ("session dressing.png", "stop dressing.png"),
+    "🛍️ Lot et offre": ("lot offre.png", "stop lot offre.png"),
+    "☀️ Printemps/Été": ("été.png", "Arrête ete.png"),
+    "🍂 Automne/Hiver": ("hiver.png", "Arrête hiver.png"),
+    "👗 Femme": ("femme.png", "Arrête femme.png"),
+    "👔 Homme": ("homme.png", "Arrête homme.png"),
+    "🧸 Enfants": ("Session enfant.png", "Fin de session enfants сия.png"),
+    "⚠️ Retrait d'un avertissement": ("retrait avertissement.png", "Arrête avertissement.png"),
+    "💔 Retrait de favoris": ("retrait fav.png", "arrête de retrouver fav.png"),
+    "✖️ Multiplicateur Mystère": ("multiplicateur mystère.png", "Arrête multiplicateur.png"),
+    "🏷️ Petits Prix": ("petit prix.png", "arrête petit prix.png"),
+    "👑 Coup de Cœur": ("stop coeur.png", "Arrête coeur.png"),
+    "⚡ Speed Session": ("Session speed.png", "Arrête speed.png"),
 }
+
 
 session = None
 
