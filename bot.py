@@ -173,8 +173,7 @@ FIXED = [
     ("🚀 Méga Boost", time(21, 0), time(21, 30), "mega"),
 ]
 
-
-  SESSION_IMAGES = {
+SESSION_IMAGES = {
     "🌙 Nocturne": ("Nocture.png", "Arrête nocturne.png"),
     "☕ Petit déjeuner": ("Session Petit Déjeuner aux Douceurs Dorées.png", "Fin de la session Petit Déjeuner.png"),
     "🍹 Apéro": ("Session Apéro _ Lady's Boost.png", "stop.png"),
