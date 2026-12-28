@@ -11,7 +11,7 @@ import discord
 from discord.ext import commands, tasks
 
 # ============================================================
-# LADY — VERSION OFFICIELLE COMPLÈTE & DÉFINITIVE
+# LADY — VERSION OFFICIELLE AVEC VÉRIFICATION DES RETOURS MP
 # ============================================================
 
 TIMEZONE = ZoneInfo("Europe/Paris")
@@ -62,6 +62,7 @@ def extract_vinted_url(text):
     return url
 
 data_lock = asyncio.Lock()
+pending_return_checks = set()
 
 def fresh_data():
     return {
@@ -158,7 +159,7 @@ async def send_image(channel, filename):
     return False
 
 # ============================================================
-# PLANNING ET CONFIGURATION DES SESSIONS
+# SESSIONS & PLANNING
 # ============================================================
 
 FIXED = [
@@ -249,6 +250,117 @@ async def begin_session(name, start, end, kind):
 
     await channel.send(text)
 
+# ============================================================
+# VÉRIFICATION DES LIENS RENDUS & RAPPEL MP
+# ============================================================
+
+async def missing_return_messages(member, old_session, channel):
+    no_return_links = old_session.get("no_return_links", set())
+    links = old_session.get("links", {})
+    if any(links.get(message_id) == member.id for message_id in no_return_links):
+        return []
+
+    missing = []
+    for message_id, owner_id in links.items():
+        if owner_id == member.id:
+            continue
+        try:
+            message = await channel.fetch_message(message_id)
+        except Exception:
+            continue
+
+        reacted = False
+        for reaction in message.reactions:
+            try:
+                async for user in reaction.users():
+                    if user.id == member.id:
+                        reacted = True
+                        break
+            except Exception:
+                pass
+            if reacted:
+                break
+        if not reacted:
+            missing.append(message)
+    return missing
+
+async def return_check_after_10_minutes(old_session, channel):
+    key = f"{old_session['name']}|{old_session['start'].isoformat()}"
+    if key in pending_return_checks:
+        return
+    pending_return_checks.add(key)
+    try:
+        participants = list(old_session.get("participants", set()))
+        if not participants or not old_session.get("links"):
+            return
+
+        waiting = {}
+        for uid in participants:
+            member = channel.guild.get_member(uid)
+            if not member:
+                continue
+            missing = await missing_return_messages(member, old_session, channel)
+            if not missing:
+                continue
+
+            waiting[uid] = member
+            jump_links = "\n".join(f"🔗 {msg.jump_url}" for msg in missing)
+            try:
+                await member.send(
+                    f"⚠️ **{old_session['name']} terminée**\n\n"
+                    f"Tu n'es pas encore à jour ! Il te manque **{len(missing)} lien(s)**.\n"
+                    "Tu as **10 minutes** pour te mettre à jour, sinon tu recevras un avertissement.\n\n"
+                    f"**Liens manquants :**\n{jump_links}"
+                )
+            except Exception:
+                pass
+
+        if not waiting:
+            return
+
+        deadline = now() + timedelta(minutes=10)
+        while waiting and now() < deadline:
+            await asyncio.sleep(20)
+            for uid, member in list(waiting.items()):
+                missing = await missing_return_messages(member, old_session, channel)
+                if not missing:
+                    try:
+                        await member.send(
+                            "✅ **Tu es à jour !**\n"
+                            "Tous les liens de la session ont bien été rendus.\n"
+                            "**Aucun avertissement.** 🌸"
+                        )
+                    except Exception:
+                        pass
+                    waiting.pop(uid, None)
+
+        for uid, member in list(waiting.items()):
+            missing = await missing_return_messages(member, old_session, channel)
+            if not missing:
+                continue
+
+            async with data_lock:
+                m = md(member.id)
+                m["warnings"] = int(m.get("warnings", 0)) + 1
+                warnings = m["warnings"]
+                save()
+
+            try:
+                await member.send(
+                    f"⚠️ Tu n'étais toujours pas à jour après 10 minutes : "
+                    f"**+1 avertissement ({warnings}/3)**."
+                )
+            except Exception:
+                pass
+
+            if warnings >= 3:
+                try:
+                    await member.timeout(timedelta(days=7), reason="3 avertissements")
+                except Exception:
+                    pass
+    finally:
+        pending_return_checks.discard(key)
+
 async def end_session():
     global session
     if not session:
@@ -262,7 +374,7 @@ async def end_session():
     if channel:
         await channel.send(f"🛑 **STOP — Fin de la session {session['name']}**")
 
-    # Tirage au sort du Méga Boost (Couronne exclusive)
+    # Tirage au sort Méga Boost (Cadeau, Nœud, Couronne 24h)
     if session["kind"] == "mega" and channel and channel.guild:
         participants = list(session.get("participants", set()))
         if len(participants) >= 3:
@@ -290,10 +402,14 @@ async def end_session():
                 f"*(La couronne est active pendant 24 heures)* ✨"
             )
 
+    old_session = session
     session = None
 
+    if channel:
+        bot.loop.create_task(return_check_after_10_minutes(old_session, channel))
+
 # ============================================================
-# RÉCEPTION DES LIENS ET GESTION DES PP
+# RÉCEPTION DES MESSAGES & POINTS
 # ============================================================
 
 @bot.event
@@ -301,7 +417,7 @@ async def on_message(message):
     if message.author.bot:
         return
 
-    # Enregistrement du dressing à l'inscription
+    # Inscription
     if message.channel.id == SALON_INSCRIPTION_ID:
         url = extract_vinted_url(message.content)
         if url:
@@ -325,7 +441,7 @@ async def on_message(message):
         except Exception:
             pass
 
-    # Participation en session
+    # Sessions
     if message.channel.id == SALON_SESSIONS_ID and session:
         url = extract_vinted_url(message.content)
         if url:
@@ -352,7 +468,7 @@ async def on_message(message):
                 m["pp_week"] = int(m.get("pp_week", 0)) + bonus_points
                 m["pp_record"] = max(int(m.get("pp_record", 0)), m["pp_week"])
                 
-                # Passage au vert à 4 PP !
+                # Rôle Vert automatique dès 4 PP
                 current_pp = m["pp_week"]
                 if current_pp >= 4 and message.guild:
                     r_vert = discord.utils.get(message.guild.roles, name=ROLE_VERT)
@@ -381,7 +497,7 @@ async def on_message(message):
     await bot.process_commands(message)
 
 # ============================================================
-# BOUCLE PRINCIPALE & ROUE DU SOIR (20H30)
+# BOUCLE DES SESSIONS & ROUE DE 20H30
 # ============================================================
 
 @tasks.loop(seconds=15)
@@ -403,7 +519,7 @@ async def session_loop():
                 save()
             await begin_session(name, start, end, kind)
 
-    # Roue à 20h30
+    # Roue de 20h30
     if n.hour == 20 and n.minute == 30 and n.second < 20:
         today_str = n.strftime("%Y-%m-%d")
         if today_str not in DATA.get("daily_wheel_runs", []):
