@@ -408,6 +408,23 @@ async def end_session():
     if channel:
         bot.loop.create_task(return_check_after_10_minutes(old_session, channel))
 
+        # Enchaîner automatiquement une session au hasard de 10 min
+        fixed_now = current_fixed()
+        if fixed_now:
+            f_name, f_start, f_end, f_kind = fixed_now
+            await begin_session(f_name, f_start, f_end, f_kind)
+        else:
+            fixed_names = {f[0] for f in FIXED}
+            available = [name for name in SESSION_IMAGES.keys() if name not in fixed_names]
+            if old_session and old_session.get("name") in available and len(available) > 1:
+                available.remove(old_session.get("name"))
+            if available:
+                next_name = random.choice(available)
+                s_start = now()
+                s_end = s_start + timedelta(minutes=10)
+                kind = "mega" if "Méga" in next_name else "normal"
+                await begin_session(next_name, s_start, s_end, kind)
+
 # ============================================================
 # RÉCEPTION DES MESSAGES & POINTS
 # ============================================================
