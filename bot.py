@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, time, date
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-import discord
+import discorda
 from discord.ext import commands, tasks
 
 # ============================================================
@@ -24,6 +24,8 @@ GIFT_PP_STEP = 6
 DIAMOND_PP_STEP = 20
 GROUP_ACCESS_PP_STEP = 6  # Accès au sans-session : règle actuelle conservée.
 TROC_GIFTS_PER_BOW = 6  # 6 cadeaux contre 1 nœud.
+NO_DEPARTURE_CLOSURES = {date(2027, 1, 3)}  # Trêve des fêtes : reprise le 10/01.
+RETURN_REACTIONS = ("✅", "❌")  # Fait / déjà en favori.
 
 SALON_SESSIONS_ID = 1521853338918977558
 SALON_VENTES_ID = 1528658847806390382
@@ -93,6 +95,7 @@ def fresh_data():
         "session_claims": [],
         "weekly_closures": [],
         "sponsor_joins": [],
+        "sponsor_reminders": [],
         "quiz_claims": [],
         "sales_daily": {},
         "sales_monthly": {},
@@ -120,6 +123,7 @@ def load_data():
         raw.setdefault("session_claims", [])
         raw.setdefault("weekly_closures", [])
         raw.setdefault("sponsor_joins", [])
+        raw.setdefault("sponsor_reminders", [])
         raw.setdefault("quiz_claims", [])
         raw.setdefault("sales_daily", {})
         raw.setdefault("sales_monthly", {})
@@ -213,6 +217,17 @@ FIXED = [
     ("🚀 Méga Boost", time(21, 0), time(21, 30), "mega"),
 ]
 
+# Événement saisonnier 2027 : dernière journée incluse.
+VALENTINE_SESSION = "💝 Cadeau de Saint-Valentin"
+MULTIPLIER_SESSION = "✖️ Multiplicateur Mystère"
+VALENTINE_START = date(2027, 1, 1)
+VALENTINE_END = date(2027, 2, 14)
+DAILY_SESSION_LIMITS = {
+    MULTIPLIER_SESSION: 1,
+    VALENTINE_SESSION: 2,
+    "💔 Retrait de favoris": 3,
+}
+
 FREE_SESSIONS = [
     "🛍️ Offre sur article",
     "🛍️ Article",
@@ -225,7 +240,8 @@ FREE_SESSIONS = [
     "🧸 Enfants",
     "⚠️ Retrait d'un avertissement",
     "💔 Retrait de favoris",
-    "✖️ Multiplicateur Mystère",
+    MULTIPLIER_SESSION,
+    VALENTINE_SESSION,
     "🏷️ Petits Prix",
     "👑 Coup de Cœur",
     "⚡ Speed Session",
@@ -251,7 +267,8 @@ SESSION_IMAGES = {
     "🧸 Enfants": ("session enfant.png", "Fin de session enfants сия.png"),
     "⚠️ Retrait d'un avertissement": ("retrait avertissement.png", "stop avertissement.png"),
     "💔 Retrait de favoris": ("retrait fav.png", "stop retrait fav.png"),
-    "✖️ Multiplicateur Mystère": ("multiplicateur mystère.png", "stop multiplicateur.png"),
+    MULTIPLIER_SESSION: ("multiplicateur mystère.png", "stop multiplicateur.png"),
+    VALENTINE_SESSION: ("st valentin.png", "stop st valentin.png"),
     "🏷️ Petits Prix": ("petit prix.png", "stop petit prix.png"),
     "👑 Coup de Cœur": ("session coup de coeur.png", "stop coeur.png"),
     "⚡ Speed Session": ("session speed.png", "stop speed.png"),
@@ -267,6 +284,8 @@ IMAGE_ALIASES = {
     "session dressing 0.png": ("session dressing.png", "dressing.png"),
     "session coup de coeur.png": ("coeur.png", "coup de coeur.png"),
     "Fin de session enfants сия.png": ("stop enfant.png", "stop enfants.png"),
+    "st valentin.png": ("saint valentin.png", "cadeau st valentin.png", "cadeau saint valentin.png"),
+    "stop st valentin.png": ("stop saint valentin.png", "stop cadeau st valentin.png"),
 }
 IMAGE_EXTENSIONS = {".png", ".webp", ".jpg", ".jpeg", ".gif"}
 
@@ -308,6 +327,8 @@ def resolve_image(filename):
 
 def audit_session_images():
     for name, pair in SESSION_IMAGES.items():
+        if not seasonal_session_enabled(name, now().date()):
+            continue
         for label, filename in zip(("DÉBUT", "STOP"), pair):
             path = resolve_image(filename)
             if path:
@@ -346,6 +367,23 @@ def next_fixed_start(n=None):
 def claim_key(name, start):
     return f"{name}|{start.strftime('%Y-%m-%dT%H:%M')}"
 
+def seasonal_session_enabled(name, day):
+    return name != VALENTINE_SESSION or VALENTINE_START <= day <= VALENTINE_END
+
+def daily_session_count(name, day):
+    day_key = day.isoformat()
+    # Récupère aussi les sessions du jour de l'ancienne version, avant la migration.
+    prefix = f"{name}|{day_key}T"
+    historical = sum(str(key).startswith(prefix) for key in DATA.get("session_claims", []))
+    saved = int(DATA.get("daily_session_counts", {}).get(day_key, {}).get(name, 0))
+    return max(historical, saved)
+
+def session_daily_available(name, day):
+    if not seasonal_session_enabled(name, day):
+        return False
+    limit = DAILY_SESSION_LIMITS.get(name)
+    return limit is None or daily_session_count(name, day) < limit
+
 async def claim_session(name, start):
     key = claim_key(name, start)
     async with data_lock:
@@ -353,6 +391,18 @@ async def claim_session(name, start):
         old_name = "🍽️ Repas" if name in ("🍽️ Repas du midi", "🌙 Repas du soir") else name
         if key in claims or claim_key(old_name, start) in claims:
             return False
+        # Le plafond est vérifié sous verrou, puis sauvegardé durablement.
+        day = start.date()
+        if not session_daily_available(name, day):
+            return False
+        if name in DAILY_SESSION_LIMITS:
+            counts = DATA.setdefault("daily_session_counts", {})
+            day_key = day.isoformat()
+            counts.setdefault(day_key, {})[name] = daily_session_count(name, day) + 1
+            oldest = (day - timedelta(days=14)).isoformat()
+            for saved_day in list(counts):
+                if saved_day < oldest:
+                    counts.pop(saved_day, None)
         claims.append(key)
         DATA["session_claims"] = claims[-100:]
         save()
@@ -386,7 +436,8 @@ async def begin_session(name, start, end, kind, is_free=False):
 
     dressing_count = random.randint(3, 10) if name == "👗 Dressing" else None
     lot_count = random.randint(2, 10) if name == "🛍️ Lot et offre" else None
-    is_multiplier = name == "✖️ Multiplicateur Mystère"
+    is_multiplier = name == MULTIPLIER_SESSION
+    is_valentine = name == VALENTINE_SESSION
 
     session = {
         "name": name,
@@ -401,6 +452,7 @@ async def begin_session(name, start, end, kind, is_free=False):
         "is_multiplier": is_multiplier,
         "links": {},
         "no_return_links": set(),
+        "bow_claimed": False,
         "mega_10_unlocked": False,
         "mega_10_rewarded": set(),
     }
@@ -408,11 +460,17 @@ async def begin_session(name, start, end, kind, is_free=False):
     async with data_lock:
         DATA["active_session"] = {
             "name": name,
+            "start": start.isoformat(),
             "end": end.isoformat(),
             "kind": kind,
+            "bow_claimed": False,
+            "bow_links": {},
         }
         if is_multiplier:
             DATA["active_session"]["multiplier_participants"] = []
+        elif is_valentine:
+            DATA["active_session"]["valentine_participants"] = []
+            DATA["active_session"]["valentine_links"] = {}
         save()
 
     start_img = SESSION_IMAGES.get(name, (None, None))[0]
@@ -423,8 +481,15 @@ async def begin_session(name, start, end, kind, is_free=False):
         text = f"👗 **HABILLAGE DE SESSION** : Liker **{dressing_count} articles** sur les dressings partagés !\n⏰ Fin à *{end.strftime('%H:%M')}*."
     elif name == "🛍️ Lot et offre":
         text = f"🛍️ **SESSION LOT ET OFFRE** : Créez un lot de **{lot_count} articles** et faites une offre !\n⏰ Fin à *{end.strftime('%H:%M')}*."
-    elif name == "✖️ Multiplicateur Mystère":
-        text = f"@everyone\n✖️ **MULTIPLICATEUR MYSTÈRE** 🎲 : 1 lien, 1 PP + un bonus surprise de 2 à 6 PP révélé à la fin !\n⏰ Fin à *{end.strftime('%H:%M')}*."
+    elif name == MULTIPLIER_SESSION:
+        text = f"✖️ **MULTIPLICATEUR MYSTÈRE** 🎲 : 1 lien, 1 PP + un bonus surprise de 2 à 6 PP révélé à la fin !\n⏰ Fin à *{end.strftime('%H:%M')}*."
+    elif name == VALENTINE_SESSION:
+        text = (
+            "💝 **CADEAU DE SAINT-VALENTIN**\n"
+            "1 lien article (une idée de cadeau) = 1 favori et +1 PP.\n"
+            "🎁 À la fin, une participante ayant posé son lien normal sera tirée au sort et gagnera 1 cadeau !\n"
+            f"⏰ Fin à *{end.strftime('%H:%M')}*."
+        )
     elif name == "🍽️ Repas du midi":
         text = f"🍽️ **REPAS DU MIDI** — 1 lien dressing = 3 favoris.\n⏰ Fin à *{end.strftime('%H:%M')}*."
     elif name == "🌙 Repas du soir":
@@ -445,6 +510,11 @@ async def begin_session(name, start, end, kind, is_free=False):
     else:
         text = f"✨ **{name}**\n⏰ Fin à *{end.strftime('%H:%M')}*."
 
+    text += (
+        "\n✅ **Fait** (favori, offre ou règle de la session effectuée)."
+        "\n❌ **Article déjà en favori**."
+        "\nSeules ces deux réactions sont prises en compte : choisissez une seule par lien."
+    )
     await channel.send(text)
 
     if kind == "mega":
@@ -454,8 +524,33 @@ async def begin_session(name, start, end, kind, is_free=False):
                 await discussion.send("@everyone 🚀 *Le Méga Boost vient de commencer !*")
             except Exception:
                 pass
+    elif is_multiplier:
+        try:
+            discussion = bot.get_channel(SALON_DISCUSSION_ID)
+            if discussion is None:
+                discussion = await bot.fetch_channel(SALON_DISCUSSION_ID)
+            await discussion.send(
+                f"@everyone ✖️ **C'est l'heure du Multiplicateur Mystère !** 🎲\n"
+                f"Rendez-vous maintenant dans <#{SALON_SESSIONS_ID}> ! "
+                f"1 lien = 1 PP + 2 à 6 PP supplémentaires révélés à la fin. "
+                f"⏰ Fin à **{end:%H:%M}**.",
+                allowed_mentions=discord.AllowedMentions(everyone=True, roles=False, users=False),
+            )
+        except Exception as exc:
+            print(f"[Multiplicateur] Annonce discussion impossible: {exc}", flush=True)
 
     print(f"Session lancée: {name} jusqu'à {end:%H:%M}")
+
+def is_return_reaction(emoji):
+    return str(emoji).replace("\ufe0f", "") in RETURN_REACTIONS
+
+async def add_return_reactions(message):
+    # Poser uniquement les deux choix officiels sur les liens acceptés.
+    for emoji in RETURN_REACTIONS:
+        try:
+            await message.add_reaction(emoji)
+        except discord.HTTPException as exc:
+            print(f"[Réactions] {message.id} : {exc}", flush=True)
 
 async def missing_return_messages(member, old_session, channel):
     no_return_links = old_session.get("no_return_links", set())
@@ -474,6 +569,8 @@ async def missing_return_messages(member, old_session, channel):
 
         reacted = False
         for reaction in message.reactions:
+            if not is_return_reaction(reaction.emoji):
+                continue
             try:
                 async for user in reaction.users():
                     if user.id == member.id:
@@ -672,6 +769,21 @@ async def finish_session():
         else:
             await channel.send("💗 Il faut au moins *3 participantes différentes* pour le tirage du Méga Boost.")
 
+def eligible_free_sessions(n, cutoff):
+    midnight = datetime.combine(n.date() + timedelta(days=1), time.min, tzinfo=TIMEZONE)
+    choices = []
+    for name in FREE_SESSIONS:
+        if not session_daily_available(name, n.date()):
+            continue
+        # Les événements spéciaux durent bien 10 minutes, sans chevaucher
+        # une session fixe, la maintenance ou la journée suivante.
+        if name in (MULTIPLIER_SESSION, VALENTINE_SESSION):
+            if min(cutoff, midnight) - n < timedelta(minutes=10):
+                continue
+        choices.append(name)
+    different = [name for name in choices if name != last_free_session]
+    return different or choices
+
 async def launch_free(n=None):
     global last_free_session
     n = n or now()
@@ -679,27 +791,18 @@ async def launch_free(n=None):
     if sunday_maintenance(n):
         return
 
-    choices = [x for x in FREE_SESSIONS if x != last_free_session]
-
-    today_prefix = n.date().isoformat()
-    retrait_count = 0
-    for claim in DATA.get("session_claims", []):
-        if "💔 Retrait de favoris" in str(claim) and today_prefix in str(claim):
-            retrait_count += 1
-    if retrait_count >= 3:
-        choices = [x for x in choices if x != "💔 Retrait de favoris"]
-
-    if not choices:
-        choices = [x for x in FREE_SESSIONS if x != "💔 Retrait de favoris" or retrait_count < 3]
-
-    name = random.choice(choices)
-    duration = 5 if name == "⚡ Speed Session" else 10
-    end = min(n + timedelta(minutes=duration), next_fixed_start(n))
-
+    cutoff = next_fixed_start(n)
     if n.weekday() == 6:
         maintenance_start = datetime.combine(n.date(), time(23, 50), tzinfo=TIMEZONE)
         if n < maintenance_start:
-            end = min(end, maintenance_start)
+            cutoff = min(cutoff, maintenance_start)
+    choices = eligible_free_sessions(n, cutoff)
+    if not choices:
+        return
+
+    name = random.choice(choices)
+    duration = 5 if name == "⚡ Speed Session" else 10
+    end = min(n + timedelta(minutes=duration), cutoff)
 
     if (end - n).total_seconds() < 30:
         return
@@ -891,15 +994,25 @@ async def award_pp(member, count=1):
     return current
 
 async def settle_active_session(channel):
-    """Verse les PP mystère et retire l'état actif dans la même sauvegarde."""
+    """Verse les bonus de fin et retire l'état actif dans la même sauvegarde."""
     async with data_lock:
         info = DATA.get("active_session") or {}
         uids = set(info.get("multiplier_participants", []))
         extra = random.randint(2, 6) if uids else 0
         for uid in uids:
             credit_pp_locked(uid, extra)
+        valentine_uids = sorted(set(info.get("valentine_participants", [])))
+        winner = random.choice(valentine_uids) if valentine_uids else None
+        if winner is not None:
+            m = md(winner)
+            m["gifts"] = int(m.get("gifts", 0)) + 1
         DATA.pop("active_session", None)
         save()
+    if winner is not None:
+        await channel.send(
+            f"💝 **Tirage Saint-Valentin : bravo <@{winner}> !** "
+            f"Tu remportes **1 cadeau 🎁** parmi les {len(valentine_uids)} participante(s)."
+        )
     if extra:
         for uid in uids:
             member = channel.guild.get_member(int(uid))
@@ -915,6 +1028,22 @@ def has_bonus_marker(content, marker):
     clean = (content or "").replace("\ufe0f", "")
     wanted = marker.replace("\ufe0f", "")
     return wanted in clean
+
+async def reject_extra_bow(msg):
+    feedback = (
+        "🎀 Le nœud de cette session a déjà été utilisé par une autre participante, "
+        "ou par toi. **Un seul lien sans rendre est autorisé pour toute la session.** "
+        "Ton nœud n'a pas été retiré : tu pourras l'utiliser lors d'une autre session. "
+        "Tu peux aussi reposer un lien normal sans le 🎀."
+    )
+    try:
+        await msg.author.send(feedback)
+    except discord.HTTPException:
+        await temp_message(msg.channel, f"{msg.author.mention} un seul nœud 🎀 est autorisé pour toute la session ; ton lien n'est pas validé.")
+    try:
+        await msg.delete()
+    except discord.HTTPException:
+        pass
 
 async def participation(msg):
     global session
@@ -941,6 +1070,8 @@ async def participation(msg):
             )
             return
 
+        # Les liens valides du Méga reçoivent aussi les deux réactions.
+        session["links"][msg.id] = uid
         if uid not in session["normal"]:
             session["normal"].add(uid)
             session["participants"].add(uid)
@@ -979,6 +1110,9 @@ async def participation(msg):
 
     # Le PP normal est compté maintenant, le bonus est tiré à la fin.
     if session.get("is_multiplier"):
+        if has_bonus_marker(content, "🎀"):
+            await temp_message(msg.channel, f"🎀 {msg.author.mention} le nœud n'est pas utilisable pendant le Multiplicateur Mystère.")
+            return
         if uid not in session["normal"]:
             async with data_lock:
                 info = DATA.get("active_session") or {}
@@ -1007,11 +1141,25 @@ async def participation(msg):
         m = md(uid)
 
         if has_bonus_marker(content, "🎀"):
-            if m["bows"] <= 0:
+            info = DATA.get("active_session") or {}
+            if session.get("bow_claimed") or session.get("no_return_links") or info.get("bow_claimed"):
+                asyncio.create_task(reject_extra_bow(msg))
+                return
+            if int(m["bows"]) <= 0:
                 asyncio.create_task(temp_message(msg.channel, f"🎀 {msg.author.mention} tu n'as pas de nœud disponible."))
                 return
-            m["bows"] -= 1
-            save()
+            before_bows = m["bows"]
+            m["bows"] = int(before_bows) - 1
+            info["bow_claimed"] = True
+            info.setdefault("bow_links", {})[str(msg.id)] = uid
+            try:
+                save()
+            except Exception:
+                m["bows"] = before_bows
+                info["bow_claimed"] = False
+                info["bow_links"].pop(str(msg.id), None)
+                raise
+            session["bow_claimed"] = True
             session["participants"].add(uid)
             session["links"][msg.id] = uid
             session["no_return_links"].add(msg.id)
@@ -1061,9 +1209,27 @@ async def participation(msg):
     session["links"][msg.id] = uid
 
     if uid not in session["normal"]:
-        session["normal"].add(uid)
-        session["participants"].add(uid)
-        current = await award_pp(msg.author)
+        if session["name"] == VALENTINE_SESSION:
+            async with data_lock:
+                info = DATA.get("active_session") or {}
+                pending = info.get("valentine_participants")
+                if pending is None:
+                    print("État Saint-Valentin indisponible.", flush=True)
+                    return
+                if str(uid) in pending:
+                    return
+                pending.append(str(uid))
+                info.setdefault("valentine_links", {})[str(msg.id)] = uid
+                current = credit_pp_locked(uid)
+                session["normal"].add(uid)
+                session["participants"].add(uid)
+                save()
+            await update_week_role(msg.author)
+            await sync_group_access(msg.author)
+        else:
+            session["normal"].add(uid)
+            session["participants"].add(uid)
+            current = await award_pp(msg.author)
         await temp_message(
             msg.channel,
             f"💗 {msg.author.mention} *+1 PP* — tu es maintenant à *{current}/{WEEKLY_PP_REQUIRED} PP* cette semaine."
@@ -1097,6 +1263,10 @@ async def validate_group_session_entry(entry, channel):
 
         reacted = False
         for reaction in previous.reactions:
+            # Ne pas modifier rétroactivement les contrôles déjà engagés avant
+            # la mise à jour. Toutes les nouvelles participations sont strictes.
+            if entry.get("strict_return_reactions") and not is_return_reaction(reaction.emoji):
+                continue
             try:
                 async for user in reaction.users():
                     if user.id == member.id:
@@ -1183,6 +1353,7 @@ async def group_session_post(msg):
                 "user_id": str(uid),
                 "required_message_ids": required_ids,
                 "validated": False,
+                "strict_return_reactions": True,
                 "created_at": created.isoformat(),
                 "warning_given": False,
                 "warning_deadline": (created + timedelta(minutes=5)).isoformat(),
@@ -1210,6 +1381,7 @@ async def group_session_post(msg):
         )
         return
 
+    await add_return_reactions(msg)
     await sync_group_access(msg.author)
     validated_now = await validate_group_session_entry(entry, msg.channel)
 
@@ -1218,6 +1390,7 @@ async def group_session_post(msg):
             msg.channel,
             f"⏱️ {msg.author.mention} ton lien est enregistré. Tu as **5 minutes** "
             f"pour faire les **{len(required_ids)} lien(s) juste au-dessus**. "
+            "Réagis avec ✅ (fait) ou ❌ (déjà en favori). Aucun autre emoji ne compte. "
             "S'il en manque au contrôle de Lady : **+1 avertissement** ⚠️"
         )
 
@@ -1530,7 +1703,7 @@ async def weekly_close(guild, closure_date):
             orange_role = discord.utils.get(guild.roles, name=ROLE_ORANGE)
             already_orange = bool(orange_role and orange_role in member.roles)
 
-            if already_orange:
+            if already_orange and closure_date not in NO_DEPARTURE_CLOSURES:
                 await set_week_roles(member, red=True)
             else:
                 await set_week_roles(member, orange=True)
@@ -1539,7 +1712,8 @@ async def weekly_close(guild, closure_date):
         red_members = [m for m in guild.members if not m.bot and not is_lady_admin(m) and red_role and red_role in m.roles]
         discussion = guild.get_channel(SALON_DISCUSSION_ID)
         notice_key = f"{guild.id}|{key}"
-        if discussion and red_members and notice_key not in DATA.setdefault("red_kick_notices", []):
+        if (closure_date not in NO_DEPARTURE_CLOSURES and discussion and red_members
+                and notice_key not in DATA.setdefault("red_kick_notices", [])):
             header = ("🔴 **AVIS DE SUPPRESSION — LUNDI MATIN**\n"
                       "Les membres ci-dessous sont en rouge après deux semaines non validées. "
                       "Ils seront retirés du serveur **lundi matin** si leur rôle rouge n'est pas retiré :\n")
@@ -1614,7 +1788,10 @@ async def monday_red_kick_scheduler():
     n = now()
     if n.weekday() != 0 or n.time() < time(8, 0):
         return
-    sunday_key = (n.date() - timedelta(days=1)).isoformat()
+    previous_sunday = n.date() - timedelta(days=1)
+    if previous_sunday in NO_DEPARTURE_CLOSURES:
+        return
+    sunday_key = previous_sunday.isoformat()
     for guild in bot.guilds:
         key = f"{guild.id}|{sunday_key}"
         if key not in DATA.setdefault("red_kick_notices", []):
@@ -1914,6 +2091,51 @@ async def on_member_join(member):
         )
     except Exception:
         pass
+
+# ============================================================
+# RAPPEL PARRAINAGE — LUNDI ET JEUDI, 17H00 (PARIS)
+# ============================================================
+
+SPONSOR_REMINDER_DAYS = (0, 3)
+SPONSOR_REMINDER_TIME = time(17, 0)
+SPONSOR_REMINDER_WINDOW_MINUTES = 5
+
+@tasks.loop(minutes=1)
+async def sponsor_reminder_scheduler():
+    n = now()
+    if n.weekday() not in SPONSOR_REMINDER_DAYS:
+        return
+    scheduled = datetime.combine(n.date(), SPONSOR_REMINDER_TIME, tzinfo=TIMEZONE)
+    if not scheduled <= n < scheduled + timedelta(minutes=SPONSOR_REMINDER_WINDOW_MINUTES):
+        return
+    day_key = n.date().isoformat()
+    try:
+        channel = bot.get_channel(SALON_DISCUSSION_ID)
+        if channel is None:
+            channel = await bot.fetch_channel(SALON_DISCUSSION_ID)
+    except Exception as exc:
+        print(f"[Parrainage] Salon discussion inaccessible : {exc}", flush=True)
+        return
+    async with data_lock:
+        claims = DATA.setdefault("sponsor_reminders", [])
+        if day_key in claims:
+            return
+        claims.append(day_key)
+        DATA["sponsor_reminders"] = claims[-90:]
+        save()
+    try:
+        await channel.send(
+            "@everyone 🎀 **Petit rappel parrainage Lady’s Boost !**\n"
+            "Invitez vos amies à rejoindre notre groupe. Pour chaque parrainage validé, "
+            "Lady vous offre **1 nœud 🎀 (lien sans rendre)**. 💗",
+            allowed_mentions=discord.AllowedMentions(everyone=True, roles=False, users=False),
+        )
+    except Exception as exc:
+        print(f"[Parrainage] Rappel impossible : {exc}", flush=True)
+
+@sponsor_reminder_scheduler.before_loop
+async def before_sponsor_reminder_scheduler():
+    await bot.wait_until_ready()
 
 # ============================================================
 # JEUX / QUIZ — 6 PAR JOUR
@@ -2296,16 +2518,396 @@ Si hier était dimanche, quel jour sera après-demain ?|mercredi
 Quel nombre à deux chiffres a une somme des chiffres égale à 14 et deux chiffres identiques ?|77
 Je suis divisible par 4 et 6, supérieur à 20 et inférieur à 30. Qui suis-je ?|24"""
 
+QUIZ_DISTRACTORS_RAW = """## Géographie
+Bosphore|Pas-de-Calais|Béring
+Rhin|Vltava|Elbe
+Ouzbékistan|Kirghizistan|Turkménistan
+Liban|Oman|Syrie
+Botswana|Namibie|Eswatini
+Caucase|Alpes|Carpates
+lac de Constance|lac d'Annecy|lac du Bourget
+Auckland|Christchurch|Canberra
+Pérou|Chili|Argentine
+mer Caspienne|mer Adriatique|mer Égée
+Euphrate|Jourdain|Nil
+Astana|Tachkent|Bichkek
+Autriche|Espagne|Croatie
+océan Pacifique|océan Atlantique|océan Austral
+Oslo|Helsinki|Tórshavn
+Norvège|Finlande|Allemagne
+Colombie|Pérou|Uruguay
+mer d'Arabie|mer Morte|mer Noire
+Etna|Stromboli|Santorin
+Madrid|Rome|Athènes
+Zagreb|Bratislava|Sarajevo
+Rocheuses|Alpes|Atlas
+Arménie|Azerbaïdjan|Moldavie
+canal de Panama|canal de Corinthe|canal de Kiel
+lac Tanganyika|lac Malawi|lac Tchad
+Rhodes|Corfou|Lesbos
+Vienne|Bratislava|Varsovie
+Malaisie|Philippines|Thaïlande
+Douchanbé|Tachkent|Achgabat
+Danube|Elbe|Loire
+## Histoire
+1987|1991|1993
+Ostie|Capoue|Ravenne
+Louis XIII|Louis XV|Louis XVI
+cunéiforme|alphabet phénicien|écriture linéaire B
+Bertha von Suttner|Irène Joliot-Curie|Jane Addams
+Mayas|Aztèques|Olmèques
+1482|1502|1512
+Napoléon III|Louis XVIII|Charles X
+prise des Tuileries|serment du Jeu de paume|proclamation de la République
+traité de Trianon|traité de Paris|traité de Saint-Germain
+Raphaël|Léonard de Vinci|Botticelli
+Rome antique|Empire perse|Égypte antique
+Henri VII|Édouard VI|Jacques Ier
+Malcolm X|Nelson Mandela|Rosa Parks
+Vasco de Gama|James Cook|Amerigo Vespucci
+1936|1945|1958
+Han|Ming|Qing
+Robert Falcon Scott|Ernest Shackleton|Fridtjof Nansen
+Socrate|Platon|Pythagore
+Athènes|Alexandrie|Smyrne
+Henri III|Louis XIII|François Ier
+Reims|Rouen|Troyes
+Explorer 1|Vostok 1|Luna 2
+1999|2000|2004
+Neville Chamberlain|Clement Attlee|Anthony Eden
+Empire inca|Empire maya|Empire romain
+Louis XV|Louis XVIII|Charles X
+Royaume-Uni|Espagne|Italie
+1789|1804|1848
+Moyen Âge|Baroque|Romantisme
+## Sciences
+Tu|Ti|Ta
+Encelade|Rhée|Japet
+fusion|condensation|solidification
+Galilée|Copernic|Descartes
+pascal|joule|watt
+azote|oxygène|bore
+foie|rate|rein
+Saturne|Neptune|Vénus
+méiose|fécondation|osmose
+tibia|humérus|radius
+oxygène|argon|dioxyde de carbone
+volt|pascal|joule
+mélanine|carotène|hémoglobine
+Andromède|Grand Nuage de Magellan|galaxie du Sombrero
+Albert Einstein|James Maxwell|Michael Faraday
+proton|neutron|positron
+roche sédimentaire|roche métamorphique|calcaire
+photosynthèse|thermogenèse|digestion
+baromètre|hygromètre|anémomètre
+CO2|C2H6|NH3
+acide citrique|acide lactique|acide sulfurique
+ionosphère|troposphère|magnétosphère
+Au|Al|Ar
+effet Joule|effet Venturi|effet photoélectrique
+Arctique|Océanie|Amérique du Sud
+44|48|50
+artères|veines|aorte
+poussée|tension|élasticité
+Néréide|Protée|Naiade
+géologie|archéologie|botanique
+## Cinéma
+Luc Besson|Claude Lelouch|Cédric Klapisch
+Black|Lestrange|Weasley
+Interstellar|Tenet|Memento
+Susan|Emily|Rachel
+Dard|Glamdring|Orcrist
+Oppenheimer|Einstein|Rutherford
+Edward Norton|Jared Leto|Christian Bale
+Martin Scorsese|David Fincher|Robert Rodriguez
+Berlin|Helsinki|Oslo
+La zone d'ombre|Le monde perdu|Le néant
+Princesse Mononoké|Mon voisin Totoro|Le Château ambulant
+Barney|Apu|Lenny
+John Travolta|Tim Roth|Bruce Willis
+Alien|Blade Runner|Solaris
+Karadoc|Gauvain|Lancelot
+Orlando Bloom|Sean Bean|Elijah Wood
+Beverly|Linda|Penny
+Dany Boon|Jean-Pierre Jeunet|Olivier Nakache
+Aliens|Abyss|True Lies
+Calvert|Hockley|Dawes
+Bobby|Samuel|Henry
+Essos|Sothoryos|Valyria
+Hill|McFly|Baines
+Nemo|Deb|Peach
+Sabre|Vance Refrigeration|Wernham Hogg
+Omar Sy|Gérard Depardieu|Jean Dujardin
+Dallas|Ruby|David
+Susan|Bree|Lynette
+Joaquin Phoenix|Jack Nicholson|Jared Leto
+James Cameron|Ridley Scott|Guillermo del Toro
+## Musique
+Frederick|Fahim|Faris
+Vangelis|Klaus Schulze|Giorgio Moroder
+Genesis|The Moody Blues|King Crimson
+Pearl Jam|Soundgarden|Alice in Chains
+Martin Gore|Alan Wilder|Andrew Fletcher
+Bach|Haendel|Corelli
+bebop|blues du Delta|swing big band
+Bob Dylan|Billy Joel|Elton John
+Katheryn Hudson|Robyn Fenty|Alecia Moore
+Téléphone|Noir Désir|Gold
+Moussorgski|Stravinsky|Prokofiev
+The Rolling Stones|The Who|The Kinks
+Bigflo et Oli|Casseurs Flowters|Tandem
+Justice|Air|Cassius
+saxophone|trombone|clarinette
+Michael Jackson|Lenny Kravitz|Stevie Wonder
+Oasis|Blur|Coldplay
+Charles Aznavour|Jacques Brel|Alain Bashung
+The Offspring|Blink-182|Sum 41
+violon|orgue|violoncelle
+Elton John|Lou Reed|Iggy Pop
+Monterey|Glastonbury|Isle of Wight
+INXS|Midnight Oil|Bee Gees
+Francis Cabrel|Michel Berger|Maxime Le Forestier
+Depeche Mode|The Smiths|Joy Division
+Diana Ross|Tina Turner|Whitney Houston
+Ludwig van Beethoven|Joseph Haydn|Franz Schubert
+decrescendo|staccato|legato
+Patrick Bruel|Daniel Balavoine|Louis Bertignac
+Fleetwood Mac|The Doobie Brothers|Dire Straits
+## Français
+Émile Zola|Honoré de Balzac|Gustave Flaubert
+anagramme|palindrome|lipogramme
+bails|bals|bailes
+favorise|favorie|favorienne
+La Peste|La Chute|L'Exil et le Royaume
+métaphore|litote|anaphore
+Victor Hugo|Jules Verne|Stendhal
+acronyme|pangramme|homonyme
+synonyme|paronyme|homonyme
+j'acquérais|j'acquère|j'acquérit
+À l'ombre des jeunes filles en fleurs|Le Côté de Guermantes|Le Temps retrouvé
+tercet|distique|sizain
+j'ai résous|j'ai résout|j'ai résoudre
+hyperbole|antithèse|anaphore
+Gaston Leroux|Georges Simenon|Jules Verne
+vitrails|vitrailles|vitraus
+Jean Racine|Molière|Voltaire
+synonymes|antonymes|anagrammes
+euphémisme|métonymie|allitération
+Jules Verne|Marcel Pagnol|Albert Camus
+octosyllabe|décasyllabe|hendécasyllabe
+crochets|parenthèses|apostrophes
+Guy de Maupassant|Honoré de Balzac|Stendhal
+soupirails|soupirailles|soupiraus
+anagramme|onomatopée|palindrome
+Pierre Corneille|Jean Racine|Marivaux
+vengeante|vengeurienne|vengeure
+biographie|nouvelle|fable
+Agatha Christie|J. R. R. Tolkien|Edgar Allan Poe
+discours|pupitre|conseil
+## Cuisine
+ricotta|mozzarella|pecorino
+cumin|cardamome|paprika
+salmorejo|ajo blanco|vichyssoise
+noisette|noix|pistache
+halloumi|manouri|graviera
+Japon|Thaïlande|Vietnam
+gochujang|wasabi|tahini
+arrabbiata|carbonara|puttanesca
+Pologne|Autriche|Roumanie
+lentilles|haricots rouges|petits pois
+liaison|beurre noisette|fond brun
+zabaglione|tiramisu|cassata
+île flottante|flan parisien|mousse au chocolat
+tajine|wok|samovar
+brandade|aïoli|ratatouille
+champignon|tofu|germes de soja
+béarnaise|mayonnaise|sauce gribiche
+éclair|religieuse|Saint-Honoré
+bleu d'Auvergne|fourme d'Ambert|gorgonzola
+garam masala|zaatar|cinq-épices
+nigiri|maki|onigiri
+Carnaroli|Vialone Nano|Basmati
+chocolat noir|chocolat au lait|chocolat en poudre
+quiche lorraine|flammiche|pissaladière
+beaufort|comté|abondance
+pâte brisée|pâte sablée|pâte à choux
+rôtissage|braisage|friture
+Mexique|Argentine|Colombie
+Saint-Honoré|religieuse|gâteau basque
+curcuma|cannelle|cardamome
+## Mode
+Pierre Balmain|Hubert de Givenchy|Cristóbal Balenciaga
+laine|lin|chanvre
+popeline|gabardine|satin
+Giorgio Armani et Sergio Galeotti|Viktor Horsting et Rolf Snoeren|Dean et Dan Caten
+mohair|angora|alpaga
+athleisure|streetwear|upcycling
+boutonnière|revers|parementure
+skinny|cigarette|carotte
+pied-de-poule|tartan|pois
+chanvre|jute|ramie
+prince-de-galles|rayures tennis|chevrons
+sergé de laine|flanelle|coton piqué
+plissage|macramé|tissage
+Constance|Birkin|Bolide
+slim|cropped|tailored
+sashiko|origami|kintsugi
+bomber|kimono|cardigan
+Jeanne Lanvin|Madeleine Vionnet|Elsa Schiaparelli
+polyester|nylon|acrylique
+cuir verni|cuir lisse|cuir grainé
+pinces|coutures|ourlets
+jupe crayon|jupe tulipe|jupe boule
+Louis Vuitton|Dior|Chanel
+Roger Vivier|Pierre Hardy|Christian Lacroix
+vichy|tartan|chevrons
+envers|lisière|doublure
+pince|fronce|surpiqûre
+acrylique|polyester|polyamide
+duffle-coat|caban|parka
+défilé|lookbook|patron
+## Animaux
+échidné|koala|wombat
+gastéropodes|bivalves|crustacés
+métamorphose|mimétisme|diapause
+requin blanc|requin pèlerin|raie manta
+casoar|émeu|kakapo
+cercopithécidés|cétacés|félidés
+étoile de mer|holothurie|ophiure
+faon|levraut|chevreau
+béluga|morse|dauphin
+rongeurs|carnivores|monotrèmes
+louveteau|blaireautin|chacal
+émeu|casoar|nandou
+lion|jaguar|léopard
+zèbre|gnou|oryx
+alevin|nymphe|chenille
+phoque|morse|béluga
+migration|hibernation|nymphose
+libellule|mante religieuse|coccinelle
+entomologie|herpétologie|ichtyologie
+kangourou|wombat|échidné
+estivation|migration|mue
+monotrèmes|carnivores|placentaires
+gestation|germination|pollinisation
+gibbon|gorille|chimpanzé
+phoque|otarie|morse
+insectes|crustacés|myriapodes
+paresseux|tatou|tapir
+albatros|goéland marin|manchot empereur
+ornithologie|mycologie|herpétologie
+louveteau|lionceau|marcassin
+## Sports
+karaté|taekwondo|aïkido
+5|6|8
+Carlos Alcaraz|David Ferrer|Feliciano López
+badminton|tennis de table|squash
+Italie|Australie|Chine
+fou|tour|dame
+3|4|6
+BMX|vélo de montagne|cyclo-cross
+baseball|cricket|tennis
+Séoul|Atlanta|Sydney
+48|54|56
+vert|jaune|blanc uni
+combiné nordique|ski alpin|pentathlon moderne
+Pays-Bas|Allemagne|Brésil
+5|6|10
+Roland-Garros|US Open|Open d'Australie
+curling|pétanque|billard
+brasse|dos crawlé|papillon
+4|6|7
+savate|muay-thaï|taekwondo
+200|300|800
+avantage|balle de set|tie-break
+bridge|belote|tarot
+football|cricket|hockey
+gymnastique artistique|natation artistique|danse sportive
+polo|lacrosse|baseball
+Chine|Corée du Sud|Mongolie
+échec et mat|roque|prise en passant
+Bol d'Or|24 Heures de Daytona|12 Heures de Sebring
+drapeau jaune|drapeau vert|drapeau rouge
+## Art
+René Magritte|Joan Miró|Max Ernst
+Georges Braque|Henri Matisse|Fernand Léger
+Louvre|Centre Pompidou|musée de l'Orangerie
+Gustave Eiffel|Le Corbusier|Frank Lloyd Wright
+galerie des Offices|palais Pitti|musée du Bargello
+Claude Monet|Paul Cézanne|Paul Gauguin
+cubisme|fauvisme|réalisme
+Camille Claudel|Auguste Bartholdi|Antoine Bourdelle
+Rembrandt|Frans Hals|Pieter de Hooch
+musée d'Orsay|musée du Prado|Galerie nationale de Londres
+Egon Schiele|Gustav Klimt|Henri de Toulouse-Lautrec
+ikebana|kirigami|kintsugi
+dadaïsme|futurisme|cubisme
+Espagne|Italie|Grèce
+fontaine des Quatre-Fleuves|fontaine du Triton|fontaine de la Barcaccia
+tempera|encaustique|aquarelle
+Claude Monet|Gustave Courbet|Edgar Degas
+Raphaël|Titien|Léonard de Vinci
+palais de Buckingham|palais de Kensington|palais de Hampton Court
+roman|baroque|néoclassique
+Georgia O'Keeffe|Leonora Carrington|Remedios Varo
+Igor Stravinsky|Sergueï Prokofiev|Nikolaï Rimski-Korsakov
+vitrail|gravure|collage
+Johannes Vermeer|Frans Hals|Jacob van Ruisdael
+Portugal|Italie|Grèce
+Henry Moore|Constantin Brancusi|Jean Arp
+expressionnisme abstrait|art nouveau|fauvisme
+Alcazar de Séville|palais de la Magdalena|palais de l'Escurial
+Auguste Renoir|Camille Pissarro|Edgar Degas
+théâtre d'Épidaure|odéon d'Hérode Atticus|théâtre de Delphes
+## Énigmes
+28|64|46
+36|40|44
+1|3|4
+1|6|11
+6|12|15
+1|6|9
+30|42|49
+100|150|200
+2|4|5
+555|575|676
+3|4|6
+6|9|10
+12|18|30
+6|7|9
+25|35|40
+T|V|W
+2|4|5
+nord|sud|est
+0|2|3
+2|4|5
+2|8|16
+6|12|27
+3|5|6
+90|180|360
+50|100|125
+49|64|66
+4|6|10
+mardi|jeudi|vendredi
+66|88|99
+20|26|28"""
+
 QUIZ_THEMES = {}
+QUIZ_DISTRACTORS = {}
 def add_quiz_question(theme, question, answers):
     QUIZ_THEMES.setdefault(theme, []).append((question, [str(a) for a in answers]))
 
+curated_rows = [row for row in QUIZ_DISTRACTORS_RAW.splitlines()
+                if row.strip() and not row.startswith("## ")]
+curated_index = 0
 for row in QUIZ_EXPERT_RAW.splitlines():
     if row.startswith("## "):
         theme = row[3:]
     elif row.strip():
         question, *answers = row.split("|")
         add_quiz_question(theme, question, answers)
+        QUIZ_DISTRACTORS[question] = curated_rows[curated_index].split("|")
+        curated_index += 1
+assert curated_index == len(curated_rows)
 
 def numeric_answers(number, unit=""):
     # Accepte les réponses numériques avec ou sans unité, ainsi que les décimales
@@ -2457,6 +3059,81 @@ def answer_keys(text):
         keys.add(stripped)
     return keys - {""}
 
+def quiz_choices(question, answers):
+    correct = answers[0]
+    accepted = set().union(*(answer_keys(a) for a in answers))
+    wrong = QUIZ_DISTRACTORS.get(question)
+    if wrong is None:
+        # Les 240 défis générés ont une réponse entière. Choix proches,
+        # différents et positifs lorsque la réponse l'est.
+        n = int(correct)
+        step = max(1, abs(n) // 15)
+        pool = {n + delta * step for delta in (-4, -3, -2, -1, 1, 2, 3, 4)}
+        pool.update((n - 1, n + 1, n - 2, n + 2))
+        if n >= 0:
+            pool = {x for x in pool if x >= 0}
+        pool.discard(n)
+        wrong = [str(x) for x in random.sample(sorted(pool), 3)]
+    result = [correct]
+    for option in wrong:
+        if not answer_keys(option) & accepted and normalize_answer(option) not in {normalize_answer(x) for x in result}:
+            result.append(option)
+    if len(result) != 4:
+        raise ValueError(f"Question QCM sans quatre réponses distinctes : {question}")
+    random.shuffle(result)
+    return result, result.index(correct)
+
+class QuizChoiceView(discord.ui.View):
+    """Quatre boutons, une seule tentative par membre, un seul gagnant."""
+    def __init__(self, correct_index):
+        super().__init__(timeout=QUIZ_ANSWER_SECONDS + 5)
+        self.correct_index = correct_index
+        self.attempted_users = set()
+        self.winner = None
+        self.closed = False
+        self.winner_event = asyncio.Event()
+        self.deadline = asyncio.get_running_loop().time() + QUIZ_ANSWER_SECONDS
+        for index, letter in enumerate("ABCD"):
+            button = discord.ui.Button(label=letter, style=discord.ButtonStyle.primary)
+            button.callback = self.make_callback(index)
+            self.add_item(button)
+
+    def make_callback(self, index):
+        async def callback(interaction):
+            await self.handle_choice(interaction, index)
+        return callback
+
+    async def handle_choice(self, interaction, index):
+        uid = interaction.user.id
+        if getattr(interaction.user, "bot", False):
+            return
+        if self.closed or asyncio.get_running_loop().time() >= self.deadline:
+            feedback = "⏱️ Cette question est terminée."
+        elif uid in self.attempted_users:
+            feedback = "⚠️ Tu as déjà répondu. Une seule tentative par question !"
+        else:
+            # Aucun await avant l'enregistrement : deux clics simultanés
+            # ne peuvent pas donner deux tentatives ni deux gagnantes.
+            self.attempted_users.add(uid)
+            if index == self.correct_index:
+                self.winner = interaction.user
+                self.closed = True
+                self.winner_event.set()
+                feedback = "✅ Tu as trouvé la bonne réponse en premier !"
+            else:
+                feedback = "❌ Mauvaise réponse. Tu pourras retenter à la prochaine question."
+        try:
+            await interaction.response.send_message(feedback, ephemeral=True)
+        except discord.HTTPException:
+            pass
+
+    def close_question(self):
+        self.closed = True
+        for i, button in enumerate(self.children):
+            button.disabled = True
+            button.style = discord.ButtonStyle.success if i == self.correct_index else discord.ButtonStyle.secondary
+        self.stop()
+
 def choose_quiz_questions(history, previous_theme=None):
     """Parcours toutes les questions nouvelles avant de recycler la banque."""
     used = set(history)
@@ -2523,50 +3200,48 @@ async def run_quiz(start_dt):
             f"🎮 **Le jeu Lady commence !**\n"
             f"Thème : **{theme}**\n"
             f"**{len(questions)} questions** — {QUIZ_ANSWER_SECONDS} secondes par question.\n"
-            "⚠️ **Une seule réponse par personne et par question**, même si elle est fausse. "
-            "Les autres tentatives ne comptent pas.\n"
-            "Première bonne réponse = 🎁. Pour les calculs, réponds en chiffres."
+            "🟦 Clique sur un des quatre boutons A, B, C ou D.\n"
+            "⚠️ **Une seule réponse par personne et par question**, même si elle est fausse.\n"
+            "Première bonne réponse = 🎁."
         )
 
         for index, (question, answers) in enumerate(questions, start=1):
-            await channel.send(f"❓ **Question {index}/{len(questions)}** — {theme}\n{question}")
-
-            normalized = set().union(*(answer_keys(a) for a in answers))
-            attempted_users = set()
-
-            def check(message):
-                if message.channel.id != SALON_JEU_ID or message.author.bot:
-                    return False
-                content = (message.content or "").strip()
-                # Un message vide, une pièce jointe seule ou une commande Lady
-                # n'est pas une tentative de réponse au quiz.
-                if not content or content.casefold().startswith("lady_"):
-                    return False
-                uid = message.author.id
-                if uid in attempted_users:
-                    return False
-                # Enregistrer la toute première réponse, correcte OU fausse.
-                # La liste est remise à zéro à la question suivante.
-                attempted_users.add(uid)
-                return bool(answer_keys(content) & normalized)
-
+            options, correct_index = quiz_choices(question, answers)
+            view = QuizChoiceView(correct_index)
+            option_text = "\n".join(f"**{letter}.** {option}" for letter, option in zip("ABCD", options))
+            question_message = await channel.send(
+                f"❓ **Question {index}/{len(questions)}** — {theme}\n{question}\n\n{option_text}",
+                view=view,
+            )
+            # 30 secondes réelles, même si d'autres membres continuent de cliquer.
+            view.deadline = asyncio.get_running_loop().time() + QUIZ_ANSWER_SECONDS
             try:
-                winner_msg = await bot.wait_for("message", timeout=QUIZ_ANSWER_SECONDS, check=check)
+                await asyncio.wait_for(view.winner_event.wait(), timeout=QUIZ_ANSWER_SECONDS)
             except asyncio.TimeoutError:
-                await channel.send(f"⏱️ Temps écoulé ! Personne n’a trouvé.\n✅ **Bonne réponse : {answers[0]}**")
+                pass
+            finally:
+                view.close_question()
+                try:
+                    await question_message.edit(view=view)
+                except discord.HTTPException:
+                    pass
+
+            winner = view.winner
+            correct_label = f"{'ABCD'[correct_index]}. {options[correct_index]}"
+            if winner is None:
+                await channel.send(f"⏱️ Temps écoulé ! Personne n’a trouvé.\n✅ **Bonne réponse : {correct_label}**")
                 continue
 
-            scores[winner_msg.author.id] = scores.get(winner_msg.author.id, 0) + 1
-
+            scores[winner.id] = scores.get(winner.id, 0) + 1
             async with data_lock:
-                m = md(winner_msg.author.id)
+                m = md(winner.id)
                 m["gifts"] += 1
                 gifts = m["gifts"]
                 save()
 
             await channel.send(
-                f"🎁 Bravo {winner_msg.author.mention} ! **+1 cadeau** — "
-                f"bonne réponse n°**{scores[winner_msg.author.id]}** dans cette partie — "
+                f"🎁 Bravo {winner.mention} ! La réponse était **{correct_label}**. **+1 cadeau** — "
+                f"bonne réponse n°**{scores[winner.id]}** dans cette partie — "
                 f"tu as maintenant **{gifts} 🎁**."
             )
 
@@ -3111,9 +3786,13 @@ async def on_message(msg):
         and session
         and VINTED.search(msg.content or "")
     ):
+        accepted = False
         async with session_lock:
             if session and now() < session["end"]:
                 await participation(msg)
+                accepted = msg.id in session["links"]
+        if accepted:
+            await add_return_reactions(msg)
         try:
             await msg.edit(suppress=True)
         except (discord.Forbidden, discord.HTTPException):
@@ -3139,21 +3818,27 @@ async def recover_stop_after_restart():
                 channel = await bot.fetch_channel(SALON_SESSIONS_ID)
             except Exception:
                 return
-        if end > now() and "multiplier_participants" in info:
-            uids = {int(uid) for uid in info["multiplier_participants"]}
+        if end > now() and ("multiplier_participants" in info or "valentine_participants" in info):
+            multiplier = "multiplier_participants" in info
+            key = "multiplier_participants" if multiplier else "valentine_participants"
+            uids = {int(uid) for uid in info[key]}
             session = {
                 "name": name,
-                "start": end - timedelta(minutes=10),
+                "start": parse_dt(info.get("start")) or end - timedelta(minutes=10),
                 "end": end,
                 "kind": "normal",
                 "free": True,
                 "normal": set(uids),
                 "participants": set(uids),
-                "links": {},
-                "no_return_links": set(),
-                "is_multiplier": True,
+                "links": {
+                    int(mid): int(uid) for mid, uid in
+                    {**info.get("valentine_links", {}), **info.get("bow_links", {})}.items()
+                },
+                "no_return_links": {int(mid) for mid in info.get("bow_links", {})},
+                "bow_claimed": bool(info.get("bow_claimed")),
+                "is_multiplier": multiplier,
             }
-            print("Multiplicateur Mystère repris après redémarrage.", flush=True)
+            print(f"{name} reprise après redémarrage.", flush=True)
             return
         # Ne pas afficher un STOP anticipé pour une session de l'ancienne version.
         if end > now():
@@ -3214,6 +3899,8 @@ async def on_ready():
         monthly_sales_scheduler.start()
     if not quiz_scheduler.is_running():
         quiz_scheduler.start()
+    if not sponsor_reminder_scheduler.is_running():
+        sponsor_reminder_scheduler.start()
     if not birthday_scheduler.is_running():
         birthday_scheduler.start()
     if not monday_red_kick_scheduler.is_running():
