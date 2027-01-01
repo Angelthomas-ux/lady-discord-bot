@@ -245,6 +245,13 @@ FREE_SESSIONS = [
     "🏷️ Petits Prix",
     "👑 Coup de Cœur",
     "⚡ Speed Session",
+    "👀 SOS Visibilité",
+    "🕰️ Les oubliés du dressing",
+    "🆕 Nouvelle pépite",
+    "🌈 Couleur mystère",
+    "🔤 Lettre mystère",
+    "💰 Prix mystère",
+    "🎯 Objectif vente",
 ]
 
 # Noms GitHub confirmés dans la conversation, avec variantes connues
@@ -272,6 +279,13 @@ SESSION_IMAGES = {
     "🏷️ Petits Prix": ("petit prix.png", "stop petit prix.png"),
     "👑 Coup de Cœur": ("session coup de coeur.png", "stop coeur.png"),
     "⚡ Speed Session": ("session speed.png", "stop speed.png"),
+    "👀 SOS Visibilité": ("sos visibilite.png", "stop sos visibilite.png"),
+    "🕰️ Les oubliés du dressing": ("oublié du dressing.png", "stop oublié du dressing.png"),
+    "🆕 Nouvelle pépite": ("nouvelle pépite.png", "stop nouvelle pépite.png"),
+    "🌈 Couleur mystère": ("couleur mystère.png", "stop couleur mystère.png"),
+    "🔤 Lettre mystère": ("lettre mystère.png", "stop lettre mysère.png"),
+    "💰 Prix mystère": ("prix mystère.png", "stop prix mystère.png"),
+    "🎯 Objectif vente": ("objectif vente.png", "stop objectif vente.png"),
 }
 
 IMAGE_ALIASES = {
@@ -286,6 +300,11 @@ IMAGE_ALIASES = {
     "Fin de session enfants сия.png": ("stop enfant.png", "stop enfants.png"),
     "st valentin.png": ("saint valentin.png", "cadeau st valentin.png", "cadeau saint valentin.png"),
     "stop st valentin.png": ("stop saint valentin.png", "stop cadeau st valentin.png"),
+    "sos visibilite.png": ("session sos visibilite.png",),
+    "stop sos visibilite.png": ("stop session sos visibilite.png",),
+    "oublié du dressing.png": ("oubliés du dressing.png", "les oubliés du dressing.png"),
+    "stop oublié du dressing.png": ("stop oubliés du dressing.png", "stop les oubliés du dressing.png"),
+    "stop lettre mysère.png": ("stop lettre mystère.png",),
 }
 IMAGE_EXTENSIONS = {".png", ".webp", ".jpg", ".jpeg", ".gif"}
 
@@ -423,6 +442,49 @@ async def send_image(channel, filename, fallback=None):
             print(f"Image impossible {path.name}: {exc}", flush=True)
     return False
 
+def session_participation_summary(active):
+    """Nombre de membres distincts et nombre de retours à faire par lien."""
+    participants = set(active.get("participants", ()))
+    links = active.get("links", {})
+    exempt = {links[mid] for mid in active.get("no_return_links", ()) if mid in links} & participants
+    returning = participants - exempt
+    expected = max(0, len(returning) - 1)
+    summary = (
+        f"👥 **{len(participants)} participante(s)**"
+        f"\n✅/❌ **{expected} réaction(s) attendue(s) sous chaque lien** "
+        "(une par personne, hors réactions de Lady)."
+    )
+    if exempt:
+        summary += (
+            f"\n🎀 Nœud : **{len(returning)} réaction(s)** sous le lien sans rendre. "
+            "La personne qui a utilisé le nœud est dispensée de faire les retours."
+        )
+    if set(links.values()) - participants:
+        summary += (
+            f"\nLien bonus d'une personne non comptée parmi les participantes : "
+            f"**{len(returning)} réaction(s)**."
+        )
+    return summary
+
+async def refresh_session_announcement(active, channel):
+    base = active.get("announcement_text")
+    if not base:
+        return
+    content = base + "\n\n" + session_participation_summary(active)
+    if active.get("announcement_rendered") == content:
+        return
+    try:
+        message = active.get("announcement")
+        if message is None and active.get("announcement_id"):
+            message = await channel.fetch_message(int(active["announcement_id"]))
+            active["announcement"] = message
+        if message is None:
+            return
+        await message.edit(content=content)
+        active["announcement_rendered"] = content
+    except discord.HTTPException as exc:
+        print(f"[Compteur session] {exc}", flush=True)
+
 async def begin_session(name, start, end, kind, is_free=False):
     global session
 
@@ -477,8 +539,32 @@ async def begin_session(name, start, end, kind, is_free=False):
     if start_img:
         await send_image(channel, start_img)
 
-    if name == "👗 Dressing":
-        text = f"👗 **HABILLAGE DE SESSION** : Liker **{dressing_count} articles** sur les dressings partagés !\n⏰ Fin à *{end.strftime('%H:%M')}*."
+    if name == "🌙 Nocturne":
+        text = f"🌙 **NOCTURNE** — 1 lien article = 1 favori.\n⏰ Fin à *{end:%H:%M}*."
+    elif name == "☕ Petit déjeuner":
+        text = f"☕ **PETIT DÉJEUNER** — 1 lien dressing = faire un lot de 3 articles et une offre sur ce lot.\n⏰ Fin à *{end:%H:%M}*."
+    elif name == "🍹 Apéro":
+        text = f"🍹 **APÉRO** — 1 lien article = 1 favori.\n⏰ Fin à *{end:%H:%M}*."
+    elif name == "🚀 Méga Boost":
+        text = f"🚀 **MÉGA BOOST** — 1 lien article = 1 favori. Lots à gagner en fin de session ! Aucun bonus utilisable pendant la session.\n⏰ Fin à *{end:%H:%M}*."
+    elif name == "🛍️ Offre sur article":
+        text = f"🛍️ **OFFRE SUR 1 ARTICLE** — 1 lien dressing = faire une offre sur 1 article du dressing.\n⏰ Fin à *{end:%H:%M}*."
+    elif name == "☀️ Printemps/Été":
+        text = f"☀️ **PRINTEMPS / ÉTÉ** — 1 lien article de printemps ou d'été = 1 favori.\n⏰ Fin à *{end:%H:%M}*."
+    elif name == "🍂 Automne/Hiver":
+        text = f"🍂 **AUTOMNE / HIVER** — 1 lien article d'automne ou d'hiver = 1 favori.\n⏰ Fin à *{end:%H:%M}*."
+    elif name == "👗 Femme":
+        text = f"👗 **FEMME** — 1 lien article femme = 1 favori.\n⏰ Fin à *{end:%H:%M}*."
+    elif name == "👔 Homme":
+        text = f"👔 **HOMME** — 1 lien article homme = 1 favori.\n⏰ Fin à *{end:%H:%M}*."
+    elif name == "🧸 Enfants":
+        text = f"🧸 **ENFANTS** — 1 lien article enfant = 1 favori.\n⏰ Fin à *{end:%H:%M}*."
+    elif name == "🏷️ Petits Prix":
+        text = f"🏷️ **PETITS PRIX** — 1 lien article à moins de 10 € = 1 favori.\n⏰ Fin à *{end:%H:%M}*."
+    elif name == "⚠️ Retrait d'un avertissement":
+        text = f"⚠️ **RETRAIT D'UN AVERTISSEMENT** — 1 lien article = 1 favori. Participation : retrait d'un avertissement en fin de session si tu en as un.\n⏰ Fin à *{end:%H:%M}*."
+    elif name == "👗 Dressing":
+        text = f"👗 **SESSION DRESSING** — 1 lien dressing = mettre **{dressing_count} articles** en favoris dans ce dressing.\n⏰ Fin à *{end:%H:%M}*."
     elif name == "🛍️ Lot et offre":
         text = f"🛍️ **SESSION LOT ET OFFRE** : Créez un lot de **{lot_count} articles** et faites une offre !\n⏰ Fin à *{end.strftime('%H:%M')}*."
     elif name == MULTIPLIER_SESSION:
@@ -499,7 +585,24 @@ async def begin_session(name, start, end, kind, is_free=False):
     elif name == "👑 Coup de Cœur":
         text = f"👑 **COUP DE CŒUR** — 1 lien article = 1 favori.\n⏰ Fin à *{end.strftime('%H:%M')}*."
     elif name == "⚡ Speed Session":
-        text = f"⚡ **SPEED SESSION EXPRESS** (5 min chrono) !\n⏰ Fin à *{end.strftime('%H:%M')}*."
+        text = f"⚡ **SPEED SESSION EXPRESS** (5 min chrono) — 1 lien article = 1 favori.\n⏰ Fin à *{end:%H:%M}*."
+    elif name == "👀 SOS Visibilité":
+        text = f"👀 **SOS VISIBILITÉ** — 1 lien d'un article ayant moins de 5 vues = 1 favori.\n⏰ Fin à *{end:%H:%M}*."
+    elif name == "🕰️ Les oubliés du dressing":
+        text = f"🕰️ **LES OUBLIÉS DU DRESSING** — 1 lien d'un article publié depuis plus d'un mois = 1 favori.\n⏰ Fin à *{end:%H:%M}*."
+    elif name == "🆕 Nouvelle pépite":
+        text = f"🆕 **NOUVELLE PÉPITE** — 1 lien d'un article publié depuis moins de 24 h = 1 favori.\n⏰ Fin à *{end:%H:%M}*."
+    elif name == "🌈 Couleur mystère":
+        color = random.choice(("noir", "blanc", "rouge", "rose", "bleu", "vert", "jaune", "orange", "violet", "beige", "gris", "marron"))
+        text = f"🌈 **COULEUR MYSTÈRE** — Lady a choisi : **{color.upper()}** !\n1 lien d'un article de cette couleur = 1 favori.\n⏰ Fin à *{end:%H:%M}*."
+    elif name == "🔤 Lettre mystère":
+        letter = random.choice("ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+        text = f"🔤 **LETTRE MYSTÈRE** — Lady a choisi la lettre **{letter}** !\n1 lien d'un article dont la marque commence par **{letter}** = 1 favori.\n⏰ Fin à *{end:%H:%M}*."
+    elif name == "💰 Prix mystère":
+        max_price = random.randint(2, 15)
+        text = f"💰 **PRIX MYSTÈRE** — Lady a choisi un prix maximum de **{max_price} €** !\n1 lien d'un article à ce prix ou moins = 1 favori.\n⏰ Fin à *{end:%H:%M}*."
+    elif name == "🎯 Objectif vente":
+        text = f"🎯 **OBJECTIF VENTE** — 1 lien d'un article que tu souhaites absolument vendre = 1 offre.\n⏰ Fin à *{end:%H:%M}*."
     elif name == "💔 Retrait de favoris":
         text = (
             f"💔 **SESSION RETRAIT DE FAVORIS**\n"
@@ -515,7 +618,19 @@ async def begin_session(name, start, end, kind, is_free=False):
         "\n❌ **Article déjà en favori**."
         "\nSeules ces deux réactions sont prises en compte : choisissez une seule par lien."
     )
-    await channel.send(text)
+    content = text + "\n\n" + session_participation_summary(session)
+    announcement = await channel.send(content)
+    session["announcement"] = announcement
+    session["announcement_text"] = text
+    session["announcement_rendered"] = content
+    announcement_id = getattr(announcement, "id", None)
+    if announcement_id is not None:
+        session["announcement_id"] = announcement_id
+        async with data_lock:
+            info = DATA.get("active_session") or {}
+            info["announcement_id"] = announcement_id
+            info["announcement_text"] = text
+            save()
 
     if kind == "mega":
         discussion = bot.get_channel(SALON_DISCUSSION_ID)
@@ -718,7 +833,7 @@ async def finish_session():
     participants = list(old["participants"])
     await channel.send(
         f"⛔ **Fin de {old['name']}**\n"
-        f"👥 *{len(participants)} participante(s)*."
+        + session_participation_summary(old)
     )
 
     if old["name"] == "⚠️ Retrait d'un avertissement" and participants:
@@ -3791,6 +3906,8 @@ async def on_message(msg):
             if session and now() < session["end"]:
                 await participation(msg)
                 accepted = msg.id in session["links"]
+                if accepted:
+                    await refresh_session_announcement(session, msg.channel)
         if accepted:
             await add_return_reactions(msg)
         try:
@@ -3837,7 +3954,10 @@ async def recover_stop_after_restart():
                 "no_return_links": {int(mid) for mid in info.get("bow_links", {})},
                 "bow_claimed": bool(info.get("bow_claimed")),
                 "is_multiplier": multiplier,
+                "announcement_id": info.get("announcement_id"),
+                "announcement_text": info.get("announcement_text"),
             }
+            await refresh_session_announcement(session, channel)
             print(f"{name} reprise après redémarrage.", flush=True)
             return
         # Ne pas afficher un STOP anticipé pour une session de l'ancienne version.
