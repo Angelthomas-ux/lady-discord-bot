@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, time, date
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-import discorda
+import discord
 from discord.ext import commands, tasks
 
 # ============================================================
